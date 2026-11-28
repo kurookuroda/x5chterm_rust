@@ -160,22 +160,25 @@ fn demo_models() {
     );
 }
 
-/// parse.rsの動作確認。実際の5chにはアクセスできないので、想定される
-/// DOM構造を模した合成HTMLでテストする(実運用時のHTMLを取得して確認してください)。
+/// parse.rsの動作確認。実際の5chにはアクセスできないので、現行read.cgiの
+/// DOM構造(2026-11実測: 番号はbutton.postid、日時はtime.date、IDはdata-userid
+/// 属性とbutton.uid)を模した合成HTMLでテストする。
+/// 以前の合成HTMLはspan.postid等を前提していて、実装とテストが同じ思い込みを
+/// 共有したまま実サイトで全件0件になる不具合を見逃した(詳細はチュートリアルの追記)。
 fn demo_parse() {
     let sample_html = r##"
-    <div class="clear post">
-      <span class="postid">1</span>
-      <span class="postusername"><b>名無しさん</b></span>
-      <span class="date">2026/09/14(月) 10:00:00</span>
-      <span class="uid">ID:abc123</span>
+    <div id="1" data-date="NG" data-userid="ID:abc123" data-id="1" class="clear post">
+      <div class="post-header"><div>
+        <button type="button" class="postid">1</button>
+        <span class="postusername"><b>名無しさん</b></span>
+      </div><span class="post-meta"><time class="date" datetime="2026-09-14T10:00:00+09:00">2026/09/14(月) 10:00:00</time><button type="button" class="uid" disabled="">ID:abc123<span class="uid-count"> [1]</span></button></span></div>
       <div class="post-content">初めてRustでHTMLパースしてみた!<br>ttp://example.com/ を貼ってみる</div>
     </div>
-    <div class="clear post">
-      <span class="postid">2</span>
-      <span class="postusername">名無しさん</span>
-      <span class="date">2026/09/14(月) 10:05:00</span>
-      <span class="uid">ID:xyz789</span>
+    <div id="2" data-date="NG" data-userid="ID:xyz789" data-id="2" class="clear post">
+      <div class="post-header"><div>
+        <button type="button" class="postid">2</button>
+        <span class="postusername">名無しさん</span>
+      </div><span class="post-meta"><time class="date" datetime="2026-09-14T10:05:00+09:00">2026/09/14(月) 10:05:00</time><button type="button" class="uid" disabled="">ID:xyz789<span class="uid-count"> [1]</span></button></span></div>
       <div class="post-content">&gt;&gt;1 &nbsp;乙</div>
     </div>
     "##;
@@ -306,11 +309,11 @@ async fn demo_history() {
 /// ExportResultを組み立ててJSON/Markdown両方の出力を確認する。
 fn demo_export() {
     let sample_html = r##"
-    <div class="clear post">
-      <span class="postid">1</span>
-      <span class="postusername"><b>名無しさん</b></span>
-      <span class="date">2026/09/14(月) 10:00:00.12</span>
-      <span class="uid">ID:abc123</span>
+    <div id="1" data-date="NG" data-userid="ID:abc123" data-id="1" class="clear post">
+      <div class="post-header"><div>
+        <button type="button" class="postid">1</button>
+        <span class="postusername"><b>名無しさん</b></span>
+      </div><span class="post-meta"><time class="date" datetime="2026-09-14T10:00:00.12+09:00">2026/09/14(月) 10:00:00.12</time><button type="button" class="uid" disabled="">ID:abc123<span class="uid-count"> [1]</span></button></span></div>
       <div class="post-content">初めてのエクスポートテスト<br>ttp://example.com/ を貼ってみる</div>
     </div>
     "##;

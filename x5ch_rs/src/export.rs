@@ -5,7 +5,10 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Serialize;
 
-use crate::parse::{inner_html, post_nodes, restore_h_prefix, HTML_TAG_PATTERN};
+use crate::parse::{
+    inner_html, post_date_text, post_nodes, post_num, post_uid_text, restore_h_prefix,
+    HTML_TAG_PATTERN,
+};
 
 static MAIL_LINK_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"<a\s+[^>]*href="/cdn-cgi/l/email-protection#([0-9a-fA-F]+)"[^>]*>(.*?)</a>"#)
@@ -208,19 +211,13 @@ pub fn extract_plain_text(content_html: &str) -> String {
 pub fn parse_posts_for_export(html_content: &str, thread_external_id: &str) -> Vec<ExportPost> {
     let document = scraper::Html::parse_document(html_content);
 
-    let postid_sel = scraper::Selector::parse("span.postid").unwrap();
     let username_sel = scraper::Selector::parse("span.postusername").unwrap();
-    let date_sel = scraper::Selector::parse("span.date").unwrap();
-    let uid_sel = scraper::Selector::parse("span.uid").unwrap();
     let content_sel = scraper::Selector::parse("div.post-content").unwrap();
 
     let mut posts = Vec::new();
 
     for node in post_nodes(&document) {
-        let Some(id_node) = node.select(&postid_sel).next() else {
-            continue;
-        };
-        let Ok(num) = id_node.text().collect::<String>().trim().parse::<u32>() else {
+        let Some(num) = post_num(node) else {
             continue;
         };
 
@@ -243,25 +240,11 @@ pub fn parse_posts_for_export(html_content: &str, thread_external_id: &str) -> V
             }
         }
 
-        let posted_at_raw = node
-            .select(&date_sel)
-            .next()
-            .map(|n| n.text().collect::<String>().trim().to_string())
-            .unwrap_or_default();
+        let posted_at_raw = post_date_text(node);
 
-        let user_id = node
-            .select(&uid_sel)
-            .next()
-            .map(|n| {
-                n.text()
-                    .collect::<String>()
-                    .trim()
-                    .strip_prefix("ID:")
-                    .unwrap_or(&n.text().collect::<String>())
-                    .trim()
-                    .to_string()
-            })
-            .unwrap_or_default();
+        let user_id = post_uid_text(node)
+            .trim_start_matches("ID:")
+            .to_string();
 
         let body_html = inner_html(node.select(&content_sel).next());
         let reply_to = extract_reply_to(&body_html);
