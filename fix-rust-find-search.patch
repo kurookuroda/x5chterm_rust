@@ -1,0 +1,374 @@
+diff --git a/x5ch_rs/src/browser.rs b/x5ch_rs/src/browser.rs
+index 4f095e7..e526608 100644
+--- a/x5ch_rs/src/browser.rs
++++ b/x5ch_rs/src/browser.rs
+@@ -95,8 +95,12 @@ impl<H: HistoryStore> Browser<H> {
+         }
+     }
+ 
+-    pub async fn search_global(&self, keyword: &str) -> Result<Vec<ThreadInfo>, SearchError> {
+-        search::search_global(&self.fetcher, &self.history, keyword).await
++    pub async fn search_global(
++        &self,
++        keyword: &str,
++        backend: search::SearchBackend,
++    ) -> Result<Vec<ThreadInfo>, SearchError> {
++        search::search_global(&self.fetcher, &self.history, keyword, backend).await
+     }
+ 
+     /// 指定スレッドをアーカイブ用の完全なJSON構造で取得する。
+diff --git a/x5ch_rs/src/cli.rs b/x5ch_rs/src/cli.rs
+index 9e34081..a7311ac 100644
+--- a/x5ch_rs/src/cli.rs
++++ b/x5ch_rs/src/cli.rs
+@@ -47,9 +47,35 @@ fn print_envelope(env: &serde_json::Value, to_stderr: bool) {
+ }
+ 
+ pub async fn run_search_command(args: &[String]) -> i32 {
+-    let Some(keyword) = args.first() else {
++    let mut backend = crate::search::SearchBackend::Auto;
++    let mut sort_mode = "asis".to_string();
++    let mut rest: Vec<String> = Vec::new();
++    let mut i = 0;
++    while i < args.len() {
++        if args[i] == "--backend" && i + 1 < args.len() {
++            match crate::search::SearchBackend::parse(&args[i + 1]) {
++                Ok(b) => backend = b,
++                Err(e) => {
++                    let err = X5chError::from(e);
++                    print_envelope(
++                        &json!({"ok": false, "error": err.to_string(), "error_type": "other", "error_url": null}),
++                        true,
++                    );
++                    return 1;
++                }
++            }
++            i += 2;
++        } else if args[i] == "--sort" && i + 1 < args.len() {
++            sort_mode = args[i + 1].clone();
++            i += 2;
++        } else {
++            rest.push(args[i].clone());
++            i += 1;
++        }
++    }
++    let Some(keyword) = rest.first() else {
+         print_envelope(
+-            &json!({"ok": false, "error": "使い方: x5ch search <keyword>", "error_type": "other"}),
++            &json!({"ok": false, "error": "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]", "error_type": "other"}),
+             true,
+         );
+         return 1;
+@@ -62,8 +88,19 @@ pub async fn run_search_command(args: &[String]) -> i32 {
+         Duration::from_secs_f64(cfg.cache_expiration),
+     );
+ 
+-    match browser.search_global(keyword).await {
++    match browser.search_global(keyword, backend).await {
+         Ok(results) => {
++            let results = match crate::search::sort_results(results, &sort_mode) {
++                Ok(r) => r,
++                Err(e) => {
++                    let err = X5chError::from(e);
++                    print_envelope(
++                        &json!({"ok": false, "error": err.to_string(), "error_type": "other", "error_url": null}),
++                        true,
++                    );
++                    return 1;
++                }
++            };
+             let results_json: Vec<_> = results
+                 .iter()
+                 .map(|r| {
+diff --git a/x5ch_rs/src/search.rs b/x5ch_rs/src/search.rs
+index a4afa7c..11119e7 100644
+--- a/x5ch_rs/src/search.rs
++++ b/x5ch_rs/src/search.rs
+@@ -1,4 +1,10 @@
+ //! 全板横断検索。Python版 search.py に対応。
++//!
++//! 検索バックエンドは2つある。
++//! - find: 公式 find.5ch.io のスレタイ検索。拾う範囲が広いが並びは勢い順で緩い。
++//! - ff5ch: ff5ch.syoboi.jp のスレタイ検索。題名一致の精度は高いが件数は少ない。
++//! 既定の Auto は find を主、ff5ch を副とし、find がエラーになるか
++//! 0件だった場合に ff5ch へ自動で切り替える。
+ 
+ use once_cell::sync::Lazy;
+ use regex::Regex;
+@@ -10,6 +16,7 @@ use crate::parse::HTML_TAG_PATTERN;
+ use crate::threads::HistoryStore;
+ 
+ pub const SEARCH_BASE_URL: &str = "https://ff5ch.syoboi.jp/?q=";
++pub const FIND_SEARCH_BASE_URL: &str = "https://find.5ch.io/search?q=";
+ 
+ static SEARCH_RESULT_PATTERN: Lazy<Regex> = Lazy::new(|| {
+     Regex::new(
+@@ -17,9 +24,39 @@ static SEARCH_RESULT_PATTERN: Lazy<Regex> = Lazy::new(|| {
+     )
+     .unwrap()
+ });
++// find.5ch.io の結果は <a class="list_line_link" href="//host/test/read.cgi/...">
++// の中に <div class="list_line_link_title">題名 (件数)</div> が入る形。
++static FIND_RESULT_PATTERN: Lazy<Regex> = Lazy::new(|| {
++    Regex::new(
++        r#"(?is)<a\s+class="list_line_link"\s+href="(//[^.]+\.5ch\.(?:net|io)/test/read\.cgi/[^/]+/\d+/?)"[^>]*>\s*<div class="list_line_link_title">(.*?)</div>"#,
++    )
++    .unwrap()
++});
+ static THREAD_URL_PATTERN: Lazy<Regex> =
+-    Lazy::new(|| Regex::new(r"https?://([^.]+)\.5ch\.(?:net|io)/test/read\.cgi/([^/]+)/(\d+)/?").unwrap());
++    Lazy::new(|| Regex::new(r"(?:https?:)?//([^.]+)\.5ch\.(?:net|io)/test/read\.cgi/([^/]+)/(\d+)/?").unwrap());
+ static TITLE_COUNT_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(.*)\((\d+)\)$").unwrap());
++// find は題名の末尾に [数字] の注記を付けることがある (例: "...購入www [862423712] (508)")。
++static FIND_TITLE_NOTE_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s*\[\d+\]$").unwrap());
++
++/// 検索バックエンドの選択。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum SearchBackend {
++    /// find を主に、失敗・0件なら ff5ch へ切替。
++    Auto,
++    Find,
++    Ff5ch,
++}
++
++impl SearchBackend {
++    pub fn parse(s: &str) -> Result<Self, SearchError> {
++        match s {
++            "auto" => Ok(Self::Auto),
++            "find" => Ok(Self::Find),
++            "ff5ch" => Ok(Self::Ff5ch),
++            _ => Err(SearchError(format!("未知の検索バックエンド: {s}"))),
++        }
++    }
++}
+ 
+ /// ff5chはUTF-8で応答するため、妥当性チェックのみ行う(不正バイトは置換文字に)。
+ pub fn to_valid_utf8(body: &[u8]) -> String {
+@@ -43,28 +80,36 @@ pub struct SearchHit {
+     pub url: String,
+ }
+ 
+-/// 検索結果HTMLをSearchHit一覧に変換する(純粋関数)。
+-pub fn parse_search_results(html_content: &str) -> Vec<SearchHit> {
+-    let mut results = Vec::new();
+-
+-    for caps in SEARCH_RESULT_PATTERN.captures_iter(html_content) {
+-        let full_url = &caps[1];
+-        let raw_title = &caps[2];
++fn clean_title(raw_title: &str, unescape: bool, strip_note: bool) -> (String, u32) {
++    let mut title = HTML_TAG_PATTERN.replace_all(raw_title, "").trim().to_string();
++    if unescape {
++        title = html_escape::decode_html_entities(&title).trim().to_string();
++    }
++    let mut count = 0u32;
++    if let Some(cm) = TITLE_COUNT_PATTERN.captures(&title.clone()) {
++        title = cm[1].trim().to_string();
++        count = cm[2].parse().unwrap_or(0);
++    }
++    if strip_note {
++        title = FIND_TITLE_NOTE_PATTERN.replace(&title, "").trim().to_string();
++    }
++    (title, count)
++}
+ 
+-        let Some(url_parts) = THREAD_URL_PATTERN.captures(full_url) else {
++fn collect_hits(
++    caps_iter: impl Iterator<Item = (String, String)>,
++    unescape: bool,
++    strip_note: bool,
++) -> Vec<SearchHit> {
++    let mut results = Vec::new();
++    for (full_url, raw_title) in caps_iter {
++        let Some(url_parts) = THREAD_URL_PATTERN.captures(&full_url) else {
+             continue;
+         };
+         let server = &url_parts[1];
+         let board_name = &url_parts[2];
+         let dat_num = &url_parts[3];
+-
+-        let mut title = HTML_TAG_PATTERN.replace_all(raw_title, "").trim().to_string();
+-        let mut count = 0u32;
+-        if let Some(cm) = TITLE_COUNT_PATTERN.captures(&title.clone()) {
+-            title = cm[1].trim().to_string();
+-            count = cm[2].parse().unwrap_or(0);
+-        }
+-
++        let (title, count) = clean_title(&raw_title, unescape, strip_note);
+         results.push(SearchHit {
+             dat_file: format!("{dat_num}.dat"),
+             title,
+@@ -73,17 +118,64 @@ pub fn parse_search_results(html_content: &str) -> Vec<SearchHit> {
+             url: format!("https://{server}.5ch.io/test/read.cgi/{board_name}/{dat_num}/"),
+         });
+     }
+-
+     results
+ }
+ 
+-/// キーワードでff5ch経由の全板横断検索を行う。
+-pub async fn search_global<H: HistoryStore>(
++/// ff5ch の検索結果HTMLをSearchHit一覧に変換する(純粋関数)。
++pub fn parse_search_results(html_content: &str) -> Vec<SearchHit> {
++    collect_hits(
++        SEARCH_RESULT_PATTERN
++            .captures_iter(html_content)
++            .map(|c| (c[1].to_string(), c[2].to_string())),
++        false,
++        false,
++    )
++}
++
++/// find.5ch.io の検索結果HTMLをSearchHit一覧に変換する(純粋関数)。
++pub fn parse_find_results(html_content: &str) -> Vec<SearchHit> {
++    collect_hits(
++        FIND_RESULT_PATTERN
++            .captures_iter(html_content)
++            .map(|c| (c[1].to_string(), c[2].to_string())),
++        true,
++        true,
++    )
++}
++
++/// 検索結果を並べ替える。
++/// - "asis": バックエンドが返した順のまま (find なら勢い順)。
++/// - "new": スレ立て時刻の新しい順。dat番号 (UNIX時刻) の降順で代用する。
++/// - "count": レス数の多い順。
++pub fn sort_results(mut results: Vec<ThreadInfo>, mode: &str) -> Result<Vec<ThreadInfo>, SearchError> {
++    match mode {
++        "asis" => Ok(results),
++        "new" => {
++            results.sort_by_key(|r| {
++                std::cmp::Reverse(
++                    r.dat_file.trim_end_matches(".dat").parse::<i64>().unwrap_or(0),
++                )
++            });
++            Ok(results)
++        }
++        "count" => {
++            results.sort_by_key(|r| std::cmp::Reverse(r.count));
++            Ok(results)
++        }
++        _ => Err(SearchError(format!("未知のソート方式: {mode}"))),
++    }
++}
++
++async fn search_with<H: HistoryStore>(
+     fetcher: &Fetcher,
+     history: &H,
+     keyword: &str,
++    backend: SearchBackend,
+ ) -> Result<Vec<ThreadInfo>, SearchError> {
+-    let search_url = format!("{SEARCH_BASE_URL}{}", quote_plus(keyword));
++    let (search_url, is_find) = match backend {
++        SearchBackend::Find => (format!("{FIND_SEARCH_BASE_URL}{}", quote_plus(keyword)), true),
++        _ => (format!("{SEARCH_BASE_URL}{}", quote_plus(keyword)), false),
++    };
+ 
+     let (body, _) = fetcher
+         .fetch(&search_url)
+@@ -91,9 +183,14 @@ pub async fn search_global<H: HistoryStore>(
+         .map_err(|e| SearchError(format!("検索エラー: {e}")))?;
+ 
+     let html_content = to_valid_utf8(&body);
++    let hits = if is_find {
++        parse_find_results(&html_content)
++    } else {
++        parse_search_results(&html_content)
++    };
+ 
+     let mut results = Vec::new();
+-    for hit in parse_search_results(&html_content) {
++    for hit in hits {
+         let last_read = history.get_last_read(&hit.board_url, &hit.dat_file).await;
+         results.push(ThreadInfo {
+             dat_file: hit.dat_file,
+@@ -108,6 +205,27 @@ pub async fn search_global<H: HistoryStore>(
+     Ok(results)
+ }
+ 
++/// キーワードで全板横断検索を行う。
++/// Auto (既定相当) は find を主にし、エラー・0件なら ff5ch へ切り替える。
++pub async fn search_global<H: HistoryStore>(
++    fetcher: &Fetcher,
++    history: &H,
++    keyword: &str,
++    backend: SearchBackend,
++) -> Result<Vec<ThreadInfo>, SearchError> {
++    match backend {
++        SearchBackend::Auto => {
++            if let Ok(results) = search_with(fetcher, history, keyword, SearchBackend::Find).await {
++                if !results.is_empty() {
++                    return Ok(results);
++                }
++            }
++            search_with(fetcher, history, keyword, SearchBackend::Ff5ch).await
++        }
++        other => search_with(fetcher, history, keyword, other).await,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -127,4 +245,48 @@ mod tests {
+         assert_eq!(hits[0].dat_file, "1700000000.dat");
+         assert_eq!(hits[0].board_url, "https://egg.5ch.io/livejupiter/");
+     }
++
++    #[test]
++    fn parse_find_results_handles_scheme_relative_and_note() {
++        // 2026-11-29 の find.5ch.io 実応答の形 (スキーム相対URL・[数字]注記・エンティティ)。
++        let sample = concat!(
++            r#"<div class="list_line">"#,
++            r#"<a class="list_line_link" href="//greta.5ch.io/test/read.cgi/poverty/1795860860">"#,
++            r#"<div class="list_line_link_title">【悲報】楽天ユーザー、金属バットを購入www  [862423712] (508)</div></a></div>"#,
++            r#"<div class="list_line">"#,
++            r#"<a class="list_line_link" href="//egg.5ch.io/test/read.cgi/stock/1795829409">"#,
++            r#"<div class="list_line_link_title">楽天証券 part224  (285)</div></a></div>"#,
++        );
++        let hits = parse_find_results(sample);
++        assert_eq!(hits.len(), 2);
++        assert_eq!(hits[0].title, "【悲報】楽天ユーザー、金属バットを購入www");
++        assert_eq!(hits[0].count, 508);
++        assert_eq!(hits[0].dat_file, "1795860860.dat");
++        assert_eq!(hits[0].board_url, "https://greta.5ch.io/poverty/");
++        assert_eq!(hits[1].title, "楽天証券 part224");
++        assert_eq!(hits[1].count, 285);
++    }
++
++    #[test]
++    fn backend_parse_and_sort_results() {
++        assert_eq!(SearchBackend::parse("auto").unwrap(), SearchBackend::Auto);
++        assert_eq!(SearchBackend::parse("find").unwrap(), SearchBackend::Find);
++        assert!(SearchBackend::parse("bogus").is_err());
++
++        let mk = |dat: &str, count: u32| ThreadInfo {
++            dat_file: format!("{dat}.dat"),
++            title: "t".into(),
++            count,
++            ikioi: 0.0,
++            board_url: "https://medaka.5ch.io/market/".into(),
++            last_read: 0,
++            url: format!("https://medaka.5ch.io/test/read.cgi/market/{dat}/"),
++        };
++        let rs = vec![mk("1700000000", 5), mk("1790000000", 1), mk("1750000000", 9)];
++        let by_new = sort_results(rs.clone(), "new").unwrap();
++        assert_eq!(by_new[0].dat_file, "1790000000.dat");
++        let by_count = sort_results(rs.clone(), "count").unwrap();
++        assert_eq!(by_count[0].count, 9);
++        assert!(sort_results(rs, "bogus").is_err());
++    }
+ }
+diff --git a/x5ch_rs/src/tui.rs b/x5ch_rs/src/tui.rs
+index 467112e..92a8f84 100644
+--- a/x5ch_rs/src/tui.rs
++++ b/x5ch_rs/src/tui.rs
+@@ -598,7 +598,7 @@ pub async fn run(
+                     if !keyword.is_empty() {
+                         state.status = format!("「{keyword}」を検索中...");
+                         terminal.draw(|f| draw(f, &state))?;
+-                        match browser.search_global(&keyword).await {
++                        match browser.search_global(&keyword, crate::search::SearchBackend::Auto).await {
+                             Ok(results) if !results.is_empty() => {
+                                 state.push(Screen::ThreadList {
+                                     title: format!("検索: {keyword}"),

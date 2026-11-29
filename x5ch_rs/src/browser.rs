@@ -95,8 +95,12 @@ impl<H: HistoryStore> Browser<H> {
         }
     }
 
-    pub async fn search_global(&self, keyword: &str) -> Result<Vec<ThreadInfo>, SearchError> {
-        search::search_global(&self.fetcher, &self.history, keyword).await
+    pub async fn search_global(
+        &self,
+        keyword: &str,
+        backend: search::SearchBackend,
+    ) -> Result<Vec<ThreadInfo>, SearchError> {
+        search::search_global(&self.fetcher, &self.history, keyword, backend).await
     }
 
     /// 指定スレッドをアーカイブ用の完全なJSON構造で取得する。

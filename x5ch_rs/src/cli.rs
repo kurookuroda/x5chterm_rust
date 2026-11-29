@@ -47,9 +47,35 @@ fn print_envelope(env: &serde_json::Value, to_stderr: bool) {
 }
 
 pub async fn run_search_command(args: &[String]) -> i32 {
-    let Some(keyword) = args.first() else {
+    let mut backend = crate::search::SearchBackend::Auto;
+    let mut sort_mode = "asis".to_string();
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--backend" && i + 1 < args.len() {
+            match crate::search::SearchBackend::parse(&args[i + 1]) {
+                Ok(b) => backend = b,
+                Err(e) => {
+                    let err = X5chError::from(e);
+                    print_envelope(
+                        &json!({"ok": false, "error": err.to_string(), "error_type": "other", "error_url": null}),
+                        true,
+                    );
+                    return 1;
+                }
+            }
+            i += 2;
+        } else if args[i] == "--sort" && i + 1 < args.len() {
+            sort_mode = args[i + 1].clone();
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let Some(keyword) = rest.first() else {
         print_envelope(
-            &json!({"ok": false, "error": "使い方: x5ch search <keyword>", "error_type": "other"}),
+            &json!({"ok": false, "error": "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]", "error_type": "other"}),
             true,
         );
         return 1;
@@ -62,8 +88,19 @@ pub async fn run_search_command(args: &[String]) -> i32 {
         Duration::from_secs_f64(cfg.cache_expiration),
     );
 
-    match browser.search_global(keyword).await {
+    match browser.search_global(keyword, backend).await {
         Ok(results) => {
+            let results = match crate::search::sort_results(results, &sort_mode) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = X5chError::from(e);
+                    print_envelope(
+                        &json!({"ok": false, "error": err.to_string(), "error_type": "other", "error_url": null}),
+                        true,
+                    );
+                    return 1;
+                }
+            };
             let results_json: Vec<_> = results
                 .iter()
                 .map(|r| {

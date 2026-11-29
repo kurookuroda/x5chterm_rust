@@ -598,7 +598,7 @@ pub async fn run(
                     if !keyword.is_empty() {
                         state.status = format!("「{keyword}」を検索中...");
                         terminal.draw(|f| draw(f, &state))?;
-                        match browser.search_global(&keyword).await {
+                        match browser.search_global(&keyword, crate::search::SearchBackend::Auto).await {
                             Ok(results) if !results.is_empty() => {
                                 state.push(Screen::ThreadList {
                                     title: format!("検索: {keyword}"),
